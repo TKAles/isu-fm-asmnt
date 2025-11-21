@@ -1,0 +1,683 @@
+'''
+    Freemelt OpenMelt Post Training Assessment
+    This script is used to generate the key for the test harness.
+    
+    Thomas Ales, Nov 2025
+    Version 3
+    ---------
+    v1 - initial implementation of hatching and contouring.
+    
+    v2 - implemented spot mode behavior for all hatch patterns.
+         defined test harness behavior / setup test cases.
+         
+    v3 - heavily commented / annotated and 
+         cleaned up code for reading and understanding to PEP-8-ish
+         compliance.
+'''
+
+import math as m
+from itertools import combinations
+from obplib import Point, Line, Beamparameters, TimedPoints, write_obp
+
+class Assessment:
+    # constants    
+    RAD2DEG = 57.29
+    DEG2RAD = 0.01745
+    MM2MICRON = 1000
+    
+    def __init__(self, xo, yo, xd, yd, bd, bp, bs):
+        '''
+            Initialize the assessment class. Length and velocity are um & um/s.
+            Power is in watts.
+            xo - origin, x
+            yo - origin, y
+            xd - delta, x
+            yd - delta, y
+            bd - beam diameter
+            bp - beam power
+            bs - beam velocity
+        '''
+        # These class properites are created on instantation
+        # they are available to all methods of the instance of the class        
+        self.x = (xo*self.MM2MICRON, self.MM2MICRON*(xo+xd))
+        self.y = (yo*self.MM2MICRON, self.MM2MICRON*(yo+yd))
+        self.beam_diameter_mm = bd
+        self.beam_diameter_um = self.beam_diameter_mm * self.MM2MICRON
+        self.beam_power_watts = bp
+        self.beam_velocity_mms = bs
+        self.beam_velocity_ums = self.beam_velocity_mms * self.MM2MICRON
+        
+        self.beam_param = Beamparameters(self.beam_diameter_mm*self.MM2MICRON, 
+                                         self.beam_power_watts)
+        self.hatching_data = []
+        pass
+    
+    def dumb_fp_range_function(self, start, stop, increment):
+        '''
+            This is a replacement to the Python built-in range so we 
+            can do floating point increments that better represent the
+            fabrication geometry
+        '''
+        current = start
+        # Is the increment positive or negative?
+        if(increment > 0):
+            # Increment until we are bigger than the stop condition
+            while current < stop:
+                yield current
+                current += increment
+        elif(increment < 0):
+            # Increment until we are smaller than the stop condition
+            while current > stop:
+                yield current
+                current += increment
+    
+    def vector_range(self, start, stop, line_vector):
+        '''
+            Function to create a range of points along a vector
+            from start to stop at increment along the vector.
+            start - tuple, start coordinate
+            stop - tuple, end coordinate
+            line_vector - tuple representing the vector in 
+                          the same coordinate order as start and stop.
+                          Use the vector that was used to generate the hatch
+                          pattern or else bad things might happen
+        '''
+        eps = 1e-4      # allowable floating point error
+        # Get the vector magnitude so we can create the unit vector
+        # and from there get the vector that represents one spotpoint step
+        vec_mag = m.sqrt(line_vector[0]**2 + line_vector[1]**2)
+        s_vec = ((line_vector[0]/vec_mag)*self.beam_diameter_um, (line_vector[1]/vec_mag)*self.beam_diameter_um)
+        
+        # Idiot check.
+        if len(start) <= 1:
+            raise Exception("Vector functions work on VECTORS.")
+        
+        # For the first point, return the first point and calculate
+        # how many points are needed indirectly by getting the distance
+        # between start and stop.
+        current = start
+        yield current
+        line_length = m.dist(start, stop)
+        
+        while True:
+            # Generate points along the step vector until our vector
+            # length is greater than the line length
+            next_pt = (current[0] + s_vec[0], current[1] + s_vec[1])
+            if m.dist(start, next_pt) > line_length:
+                break
+            
+            current = next_pt
+            yield current
+
+        # Notice how i don't even use eps in this function.
+        # bad practice but it worked well enough I could ignore it
+        yield stop
+    
+    def hatch_lines(self, hatchTheta=45, snek=False, spotMode=False):
+        '''
+        Generate line hatching. Spacing is the beam diameter.
+        hatchTheta - angle in degrees of the pattern.
+        snke - set to True to do alternating scan lines
+        spotMode - do spots instead of lines.
+        '''
+        # Clear the hatching data
+        self.hatching_data = []
+        # If we need to alternate directions keep track
+        # of the current line in the set
+        snek_counter = 0
+        
+        # Special cases for when sin == 0
+        if (hatchTheta == 0) or (hatchTheta == 180):
+            # 0 Degrees, lines will move from xo to xd
+            # Generate the y-coords
+                            # waaahhh range doesn't support floats
+                            # auto typing my ass...
+            y_coords = self.dumb_fp_range_function(self.y[0], 
+                                                   self.y[1], 
+                                                   self.beam_diameter_um)
+            for yc in y_coords:
+                spoint = Point(self.x[0], yc)
+                epoint = Point(self.x[1], yc)
+                
+                if snek is True:
+                    snek_counter += 1
+                
+                    # See if the line is odd or even and change the direction if
+                    # snaking behavior is desired
+                    if snek_counter % 2 == 1:
+                        spoint = Point(self.x[1], yc)
+                        epoint = Point(self.x[0], yc)
+                        
+                if hatchTheta == 0:
+                    # If not in spot mode, generate a normal line
+                    if (spotMode is False) or (spotMode is None):
+                        hline = Line(spoint, epoint, self.beam_velocity_ums, self.beam_param)
+                    else:
+                        # generate point vector in place of line
+                        points_reqd = int((self.x[1] - self.x[0]) / self.beam_diameter_um) + 1
+                        point_coords = [(self.x[0] + k*self.beam_diameter_um, yc) for k in range(0, points_reqd)]
+                        dwells = [(int(spotMode*1000)) for k in range(0, len(point_coords))]
+                        # reversing the points is a little trickier compared to the line
+                        # but that's where python's builtin reversed() routine comes in
+                        if snek is True and (snek_counter % 2 == 1):
+                            hline = TimedPoints([Point(p[0], p[1]) for p in reversed(point_coords)], dwells, self.beam_param)
+                        else:
+                            hline = TimedPoints([Point(p[0], p[1]) for p in point_coords], dwells, self.beam_param)
+                        
+                elif hatchTheta == 180:
+                    # Same as ideas as in the 0 degree case
+                    if(spotMode is False) or (spotMode is None):
+                        hline = Line(epoint, spoint, self.beam_velocity_ums, self.beam_param)
+                    else:
+                        points_reqd = int((self.x[1] - self.x[0]) / self.beam_diameter_um) + 1
+                        point_coords = [(self.x[1] - k*self.beam_diameter_um, yc) for k in range(0, points_reqd)]
+                        dwells = [(int(spotMode*1000)) for k in range(0, len(point_coords))]
+                        if snek is True and (snek_counter % 2 == 1):
+                            hline = TimedPoints([Point(p[0], p[1]) for p in reversed(point_coords)], dwells, self.beam_param)
+                        else:
+                            hline = TimedPoints([Point(p[0], p[1]) for p in point_coords], dwells, self.beam_param)
+                # append the data to the hatching set
+                self.hatching_data.append(hline)
+
+            if hatchTheta == 180:
+                # invert the list so it proceeds in -y, could also use reversed() here as well
+                self.hatching_data = self.hatching_data[::-1]
+            return self.hatching_data
+        
+        # Vertical special cases when cos == 0
+        if (hatchTheta == 90) or (hatchTheta == 270):
+            # generate our x-coordinates so we can do lines along the Y axis
+            # same ideas and logic as the 0/180 cases, but just swapped axes
+            x_coords = self.dumb_fp_range_function(self.x[0], self.x[1], self.beam_diameter_um)
+            snek_counter = 0
+            for xc in x_coords:
+                if snek is True:
+                    snek_counter += 1
+                    
+                    if snek_counter % 2 == 0:
+                        spoint = Point(xc, self.y[0])
+                        epoint = Point(xc, self.y[1])
+                    
+                    elif snek_counter % 2 == 1:
+                        spoint = Point(xc, self.y[1])
+                        epoint = Point(xc, self.y[0])
+                
+                else:
+                    spoint = Point(xc, self.y[0])
+                    epoint = Point(xc, self.y[1])
+                            
+                if hatchTheta == 90:
+                    if spotMode is False or None:
+                        vline = Line(spoint, epoint, self.beam_velocity_ums, self.beam_param)
+                    
+                    else:
+                        y_coords = list(self.dumb_fp_range_function(self.y[0], self.y[1], self.beam_diameter_um))
+                        pts = [Point(xc, y) for y in y_coords]
+                        if (snek is True) and (snek_counter % 2 == 1):
+                            pts = [Point(xc, y) for y in reversed(y_coords)]
+                                
+                        dwell = [int(spotMode*1000)] + [0 for x in range(0, len(pts)-1)]
+                        vline = TimedPoints(pts, dwell, self.beam_param)
+                        
+                elif hatchTheta == 270:
+                    if spotMode is False or None:
+                        vline = Line(epoint, spoint, self.beam_velocity_ums, self.beam_param)
+                    
+                    else:
+                        y_coords = list(self.dumb_fp_range_function(self.y[1], self.y[0], -self.beam_diameter_um))
+                        pts = [Point(xc, y) for y in y_coords]
+                        if (snek is True) and (snek_counter % 2 == 1):
+                            pts = [Point(xc, y) for y in reversed(y_coords)]
+                            
+                        dwell = [int(spotMode*1000)] + [0 for x in range(0, len(pts)-1)]
+                        vline = TimedPoints(pts, dwell, self.beam_param)
+                        
+                self.hatching_data.append(vline)
+            if hatchTheta == 270:
+                # 90 + 180 = 270
+                # this basically rotates the list.
+                self.hatching_data = self.hatching_data[::-1]
+            return self.hatching_data
+        
+        # Generic Angle
+        # Get vector and normal vector for the desired theta of the hatch lines
+        # need the normal to know which direction to step in, and need the vector to 
+        # know how to step
+        vec = (m.cos(hatchTheta*self.DEG2RAD), m.sin(hatchTheta*self.DEG2RAD))
+        nvec = (-1.0*m.sin(hatchTheta*self.DEG2RAD), m.cos(hatchTheta*self.DEG2RAD))
+        # We need to calculate the number of lines that could exist in the area of interest
+        # So by 'rotating' the corners of the area, it is possible to proceed along the normal direction
+        # of our line set and see how many lines will fit in the bounding box.
+        extents = [self.x[0]*nvec[0] + self.y[0]*nvec[1], self.x[1]*nvec[0] + self.y[0]*nvec[1],
+                   self.x[0]*nvec[0] + self.y[1]*nvec[1], self.x[1]*nvec[0] + self.y[1]*nvec[1]]
+        e_min = min(extents)
+        e_max = max(extents)
+        # this is a vestigal debug print statement
+        print("{0}\t{1}\t{2}\t{3}".format(*extents))
+        print("Minimum Extent: {0}\tMax Extent:{1}".format(e_min, e_max))
+        # compute number of lines we need to do
+        lines = int((e_max - e_min) / self.beam_diameter_um) + 2
+        snek_counter = 0
+        # For each line in the set, compute possible intersections
+        for idx in range(lines):
+            if snek is True:
+                snek_counter += 1
+            
+            # This is lk from the equation, it shifts the line along
+            # the normal direction    
+            pk = e_min + idx * self.beam_diameter_um
+            d2r = self.DEG2RAD
+            y_points = []
+            x_points = []
+            # Lets check the x_start and x_end boundaries
+            # do we get a y-coordinate within the box?
+            for i, x in enumerate(self.x):
+                testpt = (m.sin(hatchTheta*d2r)*x + pk) / m.cos(hatchTheta*d2r)
+                
+                if self.y[0] <= testpt <= self.y[1]:
+                    # if it's within the box, add to the list of valid points
+                    y_points.append((self.x[i], testpt))
+            
+            # Redo the check with the y_start and y_end boundaries
+            # do we get an x-coordinate within the box?
+            for i, y in enumerate(self.y):
+                testpt = (m.cos(hatchTheta*d2r)*y - pk) / m.sin(hatchTheta*d2r)
+                # if it's within the box, add to the list of valid points
+                if self.x[0] <= testpt <= self.x[1]:
+                    x_points.append((testpt, self.y[i]))
+            
+            # Combine the list of valid points, we should have 0, 2, or 4 points here    
+            valid_points = x_points + y_points
+            if len(valid_points) >= 2:
+                # Sort points along hatch direction
+                valid_points.sort(key=lambda p: p[0] if abs(vec[0]) > abs(vec[1]) else p[1])
+
+                # Pair points sequentially (each segment is two points)
+                for i in range(0, len(valid_points) - 1, 2):
+                    p1, p2 = valid_points[i], valid_points[i + 1]
+                    # this is kind of inefficent but  ¯\_(ツ)_/¯
+                    if snek_counter % 2 == 0:
+                        # if snek is never incremented you get 
+                        # unidirectional behaviour
+                        if spotMode is False or None:
+                            self.hatching_data.append(Line(
+                            Point(*p1),
+                            Point(*p2),
+                            self.beam_velocity_ums,
+                            self.beam_param
+                            ))
+                        else:
+                            # according to freemelt, if we want just to run a single power
+                            # level for a series of spots, the first element of the list should be
+                            # the desired power, followed by zeros for the rest of the points
+                            # that is what the dwells list compherension is doing
+                            obppts = [Point(c[0], c[1]) for c in list(self.vector_range(p1, p2, vec))]
+                            dwells = [int(spotMode*1000)] + [0 for x in range(0, len(obppts)-1)]
+                            self.hatching_data.append(TimedPoints(obppts, dwells, self.beam_param))
+                            
+                    elif snek_counter % 2 == 1:
+                        # Snek logic
+                        if spotMode is False or None:
+                            self.hatching_data.append(Line(
+                            Point(*p2),
+                            Point(*p1),
+                            self.beam_velocity_ums,
+                            self.beam_param))
+                        else:
+                            ivec = (-1.0*vec[0], -1.0*vec[1])
+                            obppts = [Point(c[0], c[1]) for c in list(self.vector_range(p1, p2, vec))]
+                            dwells = [int(spotMode*1000)] + [0 for x in range(0, len(obppts)-1)]
+                            self.hatching_data.append(TimedPoints(obppts, dwells, self.beam_param))
+                            
+        return self.hatching_data
+    
+    def spiral_walk(self, direction='in', pattern='ccw', spotMode=False):
+        '''
+            Do a spiral walk pattern
+            valid directions are:
+            in - start along perimeter
+            out - start at centroid
+            
+            valid spiral patterns
+            ccw - counter clockwise
+            cw - clockwise
+        '''
+        self.hatching_data = []
+        # Compute the centroid of the object.
+        center_point = (
+            (self.x[1] - self.x[0])/2, 
+            (self.y[1] - self.y[0])/2)
+        
+        if direction == 'in':
+            is_complete = False
+            segment = 0
+            walk_data = []
+            # get width and height counters
+            wid = self.x[1] - self.x[0]
+            hei = self.y[1] - self.y[0]
+            last_x = None
+            last_y = None
+            
+            while not is_complete:
+                # Initialization case, set at origin
+                # modulo 4 to get our directions in 
+                # a loop regardless of segment number
+                this_step = segment % 4
+                # Is this the first step we are taking?
+                if (last_x is None) & (last_y is None):
+                    # if so, start at xs, ys for ccw
+                    if pattern == 'ccw':
+                        last_x = self.x[0]
+                        last_y = self.y[0]
+                    # else start at the opposite corner
+                    elif pattern == 'cw':
+                        last_x = self.x[1]
+                        last_y = self.y[1]
+
+                if (this_step) == 0:
+                    # go east at full width if ccw
+                    # special case for first step
+                    if segment == 0:
+                        pp = Point(last_x, last_y)
+                        xx = last_x
+                    # all others
+                    else:
+                        try:
+                            # try to grab the last point and silently
+                            # fail if we can't
+                            if spotMode is False or spotMode is None:
+                                pp = walk_data[-1].P2
+                            else:
+                                pp = walk_data[-1].points[-1]
+                        except:
+                            pass
+                        
+                        xx = last_x
+                    # Step bookkeeping / accounting logic    
+                    if pattern == 'ccw':
+                        last_x = last_x + wid
+                        bd = self.beam_diameter_um
+                    
+                    elif pattern == 'cw':
+                        last_x = last_x - wid
+                        bd = -1.0 * self.beam_diameter_um
+                        
+                    if spotMode is None or spotMode is False:
+                        np = Point(last_x, last_y)
+                        walk_data.append(Line(pp, np, self.beam_velocity_ums, self.beam_param))
+                    else:
+                        seg_pts = list(self.dumb_fp_range_function(xx, last_x, bd))
+                        dwells = [int(spotMode*1000)] + [0 for x in range(0, len(seg_pts)-1)]
+                        pts = [Point(sp, last_y) for sp in seg_pts]
+                        walk_data.append(TimedPoints(pts, dwells, self.beam_param))
+                    # do nothing to the width and height at this stage
+                    # segment completed. Increment.
+                    segment += 1
+                    
+                elif (this_step) == 1:
+                    # go north, full height IFF first loop
+                    if segment > 1:
+                        hei -= self.beam_diameter_um
+                    
+                    yy = last_y
+                    # gank the last steps' np object
+                    try:
+                        if spotMode is False or spotMode is None:
+                            pp = walk_data[-1].P2
+                        else:
+                            pp = walk_data[-1].points[-1]
+                    except:
+                        pass
+                    
+                    
+                    if pattern == 'ccw':
+                        last_y = last_y + hei
+                        bd = self.beam_diameter_um
+                    elif pattern == 'cw':
+                        last_y = last_y - hei
+                        bd = -1.0*self.beam_diameter_um
+                        
+                    if spotMode is False or spotMode is None:
+                        np = Point(last_x, last_y)
+                        walk_data.append(Line(pp, np, self.beam_velocity_ums, self.beam_param))
+                    else:
+                        seg_pts = list(self.dumb_fp_range_function(yy, last_y, bd))
+                        dwells = [int(spotMode*1000)] + [0 for x in range(0, len(seg_pts) - 1)]
+                        pts = [Point(last_x, sp) for sp in seg_pts]
+                        walk_data.append(TimedPoints(pts, dwells, self.beam_param))
+                    segment += 1
+                    
+                elif (this_step) == 2:
+                    # go west at full width, IFF first loop
+                    if segment > 2:
+                        wid -= self.beam_diameter_um
+                    try:
+                        if spotMode is False or spotMode is None:
+                            pp = walk_data[-1].P2
+                        else:
+                            pp = walk_data[-1].points[-1]
+                    except:
+                        pass
+                    
+                    xx = last_x
+                    if pattern == 'ccw':
+                        last_x = last_x - wid
+                        bd = -1.0 * self.beam_diameter_um
+                        
+                    elif pattern == 'cw':
+                        last_x = last_x + wid
+                        bd = self.beam_diameter_um
+                        
+                    if spotMode is False or spotMode is None:
+                        np = Point(last_x, last_y)
+                        walk_data.append(Line(pp, np, self.beam_velocity_ums, self.beam_param))
+                        
+                    else:
+                        seg_pts = list(self.dumb_fp_range_function(xx, last_x, bd))
+                        dwells = [int(spotMode*1000)] + [0 for x in range(0, len(seg_pts) - 1)]
+                        pts = [Point(sp, last_y) for sp in seg_pts]
+                        walk_data.append(TimedPoints(pts, dwells, self.beam_param))
+                        
+                    segment += 1
+                
+                elif (this_step) == 3:
+                    # decrement height, go south
+                    hei -= self.beam_diameter_um
+                    yy = last_y
+                    try:
+                        if spotMode is False or spotMode is None:
+                            pp = walk_data[-1].P2
+                        else:
+                            pp = walk_data[-1].points[-1]
+                    except:
+                        pass
+                    
+                    if pattern == 'ccw':
+                        last_y = last_y - hei
+                        bd = -1.0 * self.beam_diameter_um
+                    elif pattern == 'cw':
+                        last_y = last_y + hei
+                        bd = self.beam_diameter_um
+                        
+                    if spotMode is False or spotMode is None:
+                        np = Point(last_x, last_y)
+                        walk_data.append(Line(pp, np, self.beam_velocity_ums, self.beam_param))
+                    else:
+                        seg_pts = list(self.dumb_fp_range_function(yy, last_y, bd))
+                        dwells = [int(spotMode*1000)] + [0 for x in range(0, len(seg_pts) - 1)]
+                        pts = [Point(last_x, sp) for sp in seg_pts]
+                        walk_data.append(TimedPoints(pts, dwells, self.beam_param))
+                        
+                    wid -= self.beam_diameter_um
+                    segment += 1
+                    # decrement width
+                
+                if (direction == 'in') & (
+                    (last_x == center_point[0]) & (
+                        last_y == center_point[1])):
+                    is_complete = True    
+                
+            if is_complete is True:
+                self.hatching_data = walk_data
+                                       
+            return self.hatching_data
+        
+        if direction == 'out':
+            last_x = None
+            last_y = None
+            wid = 0
+            hei = 0
+            is_complete = False
+            segment = 0
+            walk_data = []
+            
+            while not is_complete:
+                this_segment = segment % 4
+                if (last_x == None) & (last_y == None):
+                    last_x = center_point[0]
+                    last_y = center_point[0]
+                
+                if this_segment == 0:
+                    # go north by one beam diameter
+                    if segment == 0:
+                        pp = Point(last_x, last_y)
+                    else:
+                        pp = walk_data[-1].P2
+                        
+                    # increment hei by one beam diameter
+                    hei += self.beam_diameter_um
+                    # regardless of direction, this step is always north
+                    last_y += hei
+                        
+                    np = Point(last_x, last_y)
+                    walk_data.append(Line(pp, np, self.beam_velocity_ums, self.beam_param))
+                    segment += 1
+                
+                elif this_segment == 1:
+                    # go west
+                    # increment width
+                    wid += self.beam_diameter_um
+                    if pattern == 'ccw':
+                        last_x -= wid
+                    elif pattern == 'cw':
+                        last_x += wid
+                        
+                    pp = walk_data[-1].P2
+                    np = Point(last_x, last_y)
+                    walk_data.append(Line(pp, np, self.beam_velocity_ums, self.beam_param))
+                    segment += 1
+                
+                elif this_segment == 2:
+                    # go south regardless of spiral direction
+                    hei += self.beam_diameter_um
+                    last_y -= hei
+                    pp = walk_data[-1].P2
+                    np = Point(last_x, last_y)
+                    walk_data.append(Line(pp, np, self.beam_velocity_ums, self.beam_param))
+                    segment += 1
+                
+                elif this_segment == 3:
+                    # go east
+                    wid += self.beam_diameter_um
+                    if pattern == 'ccw':
+                        last_x += wid
+                    elif pattern == 'cw':
+                        last_x -= wid
+                        
+                    pp = walk_data[-1].P2
+                    np = Point(last_x, last_y)
+                    walk_data.append(Line(pp, np, self.beam_velocity_ums, self.beam_param))
+                    segment += 1
+                
+                # see if we are at x[0], y[0]
+                if(last_x == self.x[0]) & (last_y == self.y[0]):
+                    is_complete = True
+                    self.hatching_data = walk_data
+        
+        return self.hatching_data
+            
+    def draw_contour(self, direction='ccw', spotMode=False):
+        '''
+        draw contour at specified beam speed.
+        direction: cw for clockwise, ccw for counter-clockwise
+        ''' 
+        self.hatching_data = []
+        lines = [
+            (self.x[0], self.y[0]), (self.x[1], self.y[0]),
+            (self.x[1], self.y[1]), (self.x[0], self.y[1])]
+        if direction == 'ccw':
+            point_sequence = range(0, lines.__len__())
+        elif direction == 'cw':
+            point_sequence = range(lines.__len__(), 0, -1)
+        
+        for idx in point_sequence:
+            try:
+                sp = Point(*lines[idx])
+            except IndexError:
+                sp = Point(*lines[0])
+            try:
+                if direction == 'ccw':
+                    ep = Point(*lines[idx+1])
+                if direction == 'cw':
+                    ep = Point(*lines[idx-1])
+            except IndexError:
+                if direction == 'ccw':
+                    ep = Point(*lines[0])
+                elif direction == 'cw':
+                    ep = Point(*lines[-1])
+            
+            self.hatching_data.append(Line(sp, ep, self.beam_velocity_ums,
+                                           self.beam_param))
+        return self.hatching_data
+    
+    
+###################### BEHAVIOUR VALIDATION COMMANDS #################
+###################### LEFT FOR REF ONLY #############################
+###################### THIS IS NOT THE TEST HARNESS ##################
+
+# this is equivalent to an 'include guard' in c/c++ for python
+# on windows systems. if you don't know why you do this, you need to know.
+# if __name__ == '__main__':
+#     test = Assessment(0.0, 0.0, 10.0, 10.0, 0.10, 100, 100)
+#     #Arbitrary Hatch Testing, Spot Mode
+#     write_obp(test.hatch_lines(0, spotMode=0.250), "test_hatch_0_spot.obp")
+#     write_obp(test.hatch_lines(0, spotMode=0.250, snek=True), "test_hatch_0_spot_snek.obp")
+#     write_obp(test.hatch_lines(180, spotMode=0.250), "test_hatch_180_spot.obp")
+#     write_obp(test.hatch_lines(180, spotMode=0.250, snek=True), "test_hatch_180_spot_snek.obp")
+#     write_obp(test.hatch_lines(90, spotMode=0.250), "test_hatch_90_spot.obp")
+#     write_obp(test.hatch_lines(90, spotMode=0.250, snek=True), "test_hatch_90_spot_snek.obp")
+#     write_obp(test.hatch_lines(270, spotMode=0.250), "test_hatch_270_spot.obp")
+#     write_obp(test.hatch_lines(270, spotMode=0.250, snek=True), "test_hatch_270_spot_snek.obp")
+#     write_obp(test.hatch_lines(45, spotMode=0.250), "test_hatch_45_spot.obp")
+#     write_obp(test.hatch_lines(45, spotMode=0.250, snek=True), "test_hatch_45_spot_snek.obp")
+    
+#     #Generation (Unimode)
+#     for test_angle in range(0, 360, 15):
+#         print(f"Generating Angle {test_angle}...")
+#         write_obp(test.hatch_lines(test_angle), "test_hatch_" + str(test_angle) + "_uni.obp")
+#         write_obp(test.hatch_lines(test_angle, snek=True), "test_hatch_" + str(test_angle) + "_uni_snek.obp")
+#         write_obp(test.hatch_lines(test_angle, spotMode=0.250), "test_hatch_" + str(test_angle) + "_spot_snek.obp")
+#         write_obp(test.hatch_lines(test_angle, spotMode=0.250, snek=True), "test_hatch_" + str(test_angle) + "_spot_snek.obp")
+    
+#     #Spiral Generation
+#     print("Generating Spirals...")
+#     write_obp(test.spiral_walk('out', 'cw'), 'test_spiral_out_cw.obp')
+#     write_obp(test.spiral_walk('out', 'ccw'), 'test_spiral_out_ccw.obp')
+#     write_obp(test.spiral_walk('in', 'cw'), 'test_spiral_in_cw.obp')
+#     write_obp(test.spiral_walk('in', 'ccw'), 'test_spiral_in_ccw.obp')
+#     print("spotMode Spirals....")
+#     write_obp(test.spiral_walk('in', 'cw', 0.250), 'test_spot_spiral_out_cw.obp')
+#     write_obp(test.spiral_walk('in', 'ccw', 0.250), 'test_spot_spiral_out_ccw.obp')
+#     write_obp(test.spiral_walk('out', 'ccw', 0.250), 'test_spiral_out_ccw_spot.obp')
+#     write_obp(test.spiral_walk('in', 'cw', 0.250), 'test_spiral_in_cw_spot.obp')
+    
+#     # Contour Check
+#     print("Generating contours...")
+#     write_obp(test.draw_contour('ccw'), 'test_contour_ccw.obp')
+#     write_obp(test.draw_contour('cw'), 'test_contour_cw.obp')
+# qed
+    
+
+
+    
+    
